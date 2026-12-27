@@ -1,0 +1,95 @@
+name: Validate LESsplit setup and compare complete trajectory outputs
+on:
+  push:
+    branches: ['verify/lessplit-bundled-9840918']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      OMP_NUM_THREADS: 1
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 98409182649e5a08497b2ba3fa76f4abe56ca5a8
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify sources and configure serial GNU build
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 98409182649e5a08497b2ba3fa76f4abe56ca5a8
+          test "$(git rev-parse HEAD^)" = 8879402e8c48e97bd2ceff9d156b277284622d34
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = src/Action_LESsplit.cpp
+          git diff HEAD^ HEAD
+          git restore --source=HEAD^ -- src/Action_LESsplit.cpp
+          git diff --exit-code HEAD^ -- src
+          g++ --version
+          gfortran --version
+          lscpu | head -24
+          ./configure --nobuildlibs -nobzlib -nozlib -nonetcdf -nosanderlib -noarpack -noblas -nolapack -nofftw3 -noreadline -notng gnu
+          head -35 config.h
+      - name: Build the parent, then recompile the sole changed unit
+        id: build
+        run: |
+          source cpptraj.sh
+          make -j4 install > "$RUNNER_TEMP/build.log" 2>&1 || { tail -50 "$RUNNER_TEMP/build.log"; exit 1; }
+          tail -10 "$RUNNER_TEMP/build.log"
+          cp bin/cpptraj bin/parent
+          git restore -- src/Action_LESsplit.cpp
+          git diff --exit-code -- src/Action_LESsplit.cpp
+          touch src/Action_LESsplit.cpp
+          set -o pipefail
+          make -j4 install 2>&1 | tee "$RUNNER_TEMP/relink.log"
+          grep -F 'Action_LESsplit' "$RUNNER_TEMP/relink.log"
+          if cmp -s bin/parent bin/cpptraj; then exit 1; fi
+      - name: Check full LES split, average and combined commands
+        run: |
+          source cpptraj.sh
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import subprocess,sys,tempfile,statistics,time,os,shutil
+          src=Path("test/Test_LESsplit")
+          executables=[Path("bin/parent").resolve(),Path("bin/cpptraj").resolve()]
+          def run(w,i):
+              start=time.perf_counter_ns()
+              p=subprocess.run([executables[i],"-i","les.in"],cwd=w,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=45)
+              elapsed=(time.perf_counter_ns()-start)/1e6
+              if p.returncode or "Error:" in p.stdout:
+                  print(p.stdout[-2000:])
+                  raise RuntimeError(p.returncode)
+              counts=[l.strip() for l in p.stdout.splitlines() if "atoms in LES copy" in l]
+              outputs={f.name:f.read_bytes() for f in sorted(w.glob("*")) if f.name.startswith(("avg.crd","splittraj."))}
+              assert counts and outputs and all(outputs.values())
+              for f in outputs:(w/f).unlink()
+              return elapsed,counts,outputs
+          with tempfile.TemporaryDirectory() as temp:
+              w=Path(temp)
+              for f in ["lesparm","run0.crd"]:shutil.copyfile(src/f,w/f)
+              for args in ["out splittraj average avg.crd","out splittraj","average avg.crd"]:
+                  (w/"les.in").write_text("parm lesparm\ntrajin run0.crd\nlessplit "+args+"\n")
+                  times=[[],[]]
+                  for r,order in enumerate([(0,1),(1,0)]*5):
+                      for i in order:
+                          dt,counts,outputs=run(w,i)
+                          if r==0 and i==0:
+                              ref=(counts,outputs)
+                              print("INPUT",args,counts,[(k,len(v)) for k,v in outputs.items()])
+                              if "out " in args:assert len([k for k in outputs if k.startswith("splittraj.")])==len(counts)
+                              if "average" in args:assert "avg.crd" in outputs
+                          assert ref==(counts,outputs)
+                          if r>=2:times[i].append(dt)
+                  a,b=map(statistics.median,times)
+                  print("RESULT",args,len(times[0]),"median ms",a,b,"speedup",a/b,"wins",sum(x>y for x,y in zip(*times)))
+                  print("SAMPLES",times)
+          PY
+      - name: Run upstream regression and require both comparisons
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          source cpptraj.sh
+          cd test/Test_LESsplit
+          bash RunTest.sh 2>&1 | tee "$RUNNER_TEMP/test.log"
+          grep -F 'All 2 comparisons passed.' "$RUNNER_TEMP/test.log"
