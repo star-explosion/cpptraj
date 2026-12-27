@@ -1,0 +1,160 @@
+name: Check LES masks and compare short and repeated trajectories under OpenMP
+on:
+  push:
+    branches: ['verify/lessplit-openmp-9840918']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      OMP_NUM_THREADS: 4
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 98409182649e5a08497b2ba3fa76f4abe56ca5a8
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify sources and configure OpenMP GNU build
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 98409182649e5a08497b2ba3fa76f4abe56ca5a8
+          test "$(git rev-parse HEAD^)" = 8879402e8c48e97bd2ceff9d156b277284622d34
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = src/Action_LESsplit.cpp
+          git diff HEAD^ HEAD
+          git restore --source=HEAD^ -- src/Action_LESsplit.cpp
+          git diff --exit-code HEAD^ -- src
+          g++ --version
+          gfortran --version
+          lscpu | head -24
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -qq libreadline-dev libbz2-dev zlib1g-dev
+          ./configure -openmp --nobuildlibs -nonetcdf -nosanderlib -noarpack -noblas -nolapack -nofftw3 -notng gnu
+          grep -E '^(CXX|CPPTRAJ_LIB|READLINE|DIRECTIVES|LDFLAGS)' config.h
+      - name: Build the parent, then recompile the sole changed unit
+        id: build
+        run: |
+          source cpptraj.sh
+          make -j4 install > "$RUNNER_TEMP/build.log" 2>&1 || { tail -50 "$RUNNER_TEMP/build.log"; exit 1; }
+          tail -10 "$RUNNER_TEMP/build.log"
+          cp bin/cpptraj.OMP bin/parent
+          git restore -- src/Action_LESsplit.cpp
+          git diff --exit-code -- src/Action_LESsplit.cpp
+          touch src/Action_LESsplit.cpp
+          set -o pipefail
+          make -j4 install 2>&1 | tee "$RUNNER_TEMP/relink.log"
+          grep -F 'Action_LESsplit' "$RUNNER_TEMP/relink.log"
+          if cmp -s bin/parent bin/cpptraj.OMP; then exit 1; fi
+      - name: Check combined output over increasing frame counts
+        run: |
+          source cpptraj.sh
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import subprocess,sys,tempfile,statistics,time,os,shutil
+          src=Path("test/Test_LESsplit")
+          executables=[Path("bin/parent").resolve(),Path("bin/cpptraj.OMP").resolve()]
+          def run(w,i):
+              start=time.perf_counter_ns()
+              p=subprocess.run([executables[i],"-i","les.in"],cwd=w,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=45)
+              elapsed=(time.perf_counter_ns()-start)/1e6
+              if p.returncode or "Error:" in p.stdout:
+                  print(p.stdout[-2000:])
+                  raise RuntimeError(p.returncode)
+              counts=[l.strip() for l in p.stdout.splitlines() if "atoms in LES copy" in l]
+              outputs={f.name:f.read_bytes() for f in sorted(w.glob("*")) if f.name.startswith(("avg.crd","splittraj."))}
+              assert counts and outputs and all(outputs.values())
+              for f in outputs:(w/f).unlink()
+              n=re.search(r"Read (\d+) frames and processed (\d+) frames",p.stdout)
+              assert n,p.stdout[-1200:]
+              return elapsed,counts,outputs,tuple(map(int,n.groups()))
+          import re
+          print('ENV threads',os.environ['OMP_NUM_THREADS'])
+          header,body=(src/'run0.crd').read_bytes().split(b'\n',1)
+          assert body.endswith(b'\n')
+          with tempfile.TemporaryDirectory() as temp:
+              w=Path(temp)
+              shutil.copyfile(src/'lesparm',w/'lesparm')
+              (w/"les.in").write_text("parm lesparm\ntrajin run0.crd\nlessplit out splittraj average avg.crd\n")
+              for repeat in (1,4,20):
+                  (w/'run0.crd').write_bytes(header+b'\n'+body*repeat)
+                  times=[[],[]]
+                  for r,order in enumerate([(0,1),(1,0)]*6):
+                      for i in order:
+                          dt,counts,outputs,frames=run(w,i)
+                          if r==0 and i==0:
+                              assert len(counts)==3
+                              assert set(outputs)=={'avg.crd','splittraj.0','splittraj.1','splittraj.2'}
+                              print('INPUT',repeat,counts,frames,[len(v) for v in outputs.values()])
+                              if repeat==1:
+                                  initial=outputs
+                                  nframes=frames[0]
+                              reference=outputs
+                              initial_counts=counts if repeat==1 else initial_counts
+                              for k,v in initial.items():
+                                  first,data=v.split(b'\n',1)
+                                  assert outputs[k].split(b'\n',1)[1]==data*repeat,k
+                          assert frames==(nframes*repeat,nframes*repeat)
+                          assert counts==initial_counts and reference==outputs
+                          if r>=2:times[i].append(dt)
+                  a,b=map(statistics.median,times)
+                  print('RESULT',frames,len(times[0]),'median ms',a,b,'speedup',a/b,'wins',sum(x>y for x,y in zip(*times)))
+                  print('SAMPLES',times)
+          PY
+      - name: Compare selected atom indices and extents on every short copy pattern
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          source cpptraj.sh
+          python3 -u - <<'PY'
+          import subprocess
+          from pathlib import Path
+          output=['#include "Action_LESsplit.h"', '#include <iostream>', 'typedef std::vector<AtomMask> MaskArray;']
+          for ref,name in [('HEAD^','before'),('HEAD','after')]:
+              src=subprocess.check_output(['git','show',ref+':src/Action_LESsplit.cpp'],text=True)
+              loop=src[src.index('    lesMasks_.clear();'):src.index('      mprintf("\\t%i atoms in LES copy')]
+              assert 'AddSelectedAtom(' in loop if name=='after' else 'AddAtom(' in loop
+              output.append('MaskArray '+name+'(LES_ParmType const& data) { MaskArray lesMasks_;')
+              output.append(loop.replace('setup.Top().LES()','data'))
+              output.append('} return lesMasks_; }')
+          output.append(r"""
+          int main() {
+            unsigned int cases = 0, empty = 0, partial = 0;
+            for (int n = 0; n <= 7; n++) {
+              for (int sample = 0; sample < (1 << (2*n)); ++sample) {
+                LES_ParmType data;
+                for (int i = 0; i < n; ++i)
+                  data.AddLES_Atom(LES_AtomType(1, (sample >> (2*i)) & 3, 0));
+                MaskArray a = before(data), b = after(data);
+                if (a.size() != b.size()) return 2;
+                for (unsigned int j = 0; j < a.size(); ++j) {
+                  if (a[j].Selected() != b[j].Selected() || a[j].Natom() != b[j].Natom()) return 3;
+                  std::vector<int> expected;
+                  for (int i = 0; i < n; ++i) {
+                    unsigned int id = (sample >> (2*i)) & 3;
+                    if (!id || id == j+1) expected.push_back(i);
+                  }
+                  if (b[j].Selected()!=expected || b[j].Natom()!=(expected.empty()?0:expected.back()+1)) return 4;
+                  if (expected.empty()) ++empty;
+                  else if (expected.back()!=n-1) ++partial;
+                }
+                ++cases;
+              }
+            }
+            std::cout << "CONTROL matched patterns " << cases << " empty masks " << empty << " non-final extents " << partial << std::endl;
+            return cases==21845 && empty && partial ? 0 : 5;
+          }
+          """)
+          Path('src/VerifyLesMasks.cpp').write_text('\n'.join(output))
+          Path('src/masks.mk').write_text('include Makefile\ncheckles: VerifyLesMasks.o\n\t$(CXX) -o checkles VerifyLesMasks.o $(filter-out main.o,$(OBJECTS)) $(CUDA_TARGET) $(FFT_TARGET) $(READLINE_LIB) $(CPPTRAJ_LIB) $(LDFLAGS) $(CPPTRAJONLY_LIB)\n')
+          PY
+          make -C src -f masks.mk checkles > "$RUNNER_TEMP/les.log" 2>&1 || { tail -25 "$RUNNER_TEMP/les.log" | cut -c1-300; exit 1; }
+          src/checkles
+      - name: Run upstream regression and require both comparisons
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          source cpptraj.sh
+          cd test/Test_LESsplit
+          bash RunTest.sh openmp 2>&1 | tee "$RUNNER_TEMP/test.log"
+          grep -F 'All 2 comparisons passed.' "$RUNNER_TEMP/test.log"
