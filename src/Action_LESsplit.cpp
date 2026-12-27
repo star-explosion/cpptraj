@@ -69,14 +69,17 @@ Action::RetType Action_LESsplit::Setup(ActionSetup& setup) {
     for (LES_Array::const_iterator les = setup.Top().LES().Array().begin();
                                    les != setup.Top().LES().Array().end(); ++les, ++atom)
     {
-      // Copy 0 is in all copies
+      // Each mask receives strictly increasing atom indices. Copy 0 is in all copies.
       if ( les->Copy() == 0 ) {
         for (MaskArray::iterator mask = lesMasks_.begin(); mask != lesMasks_.end(); ++mask)
-          mask->AddAtom( atom );
+          mask->AddSelectedAtom( atom );
       } else
-        lesMasks_[ les->Copy() - 1 ].AddAtom( atom );
+        lesMasks_[ les->Copy() - 1 ].AddSelectedAtom( atom );
     }
     for (unsigned int i = 0; i < lesMasks_.size(); i++) {
+      // AddSelectedAtom does not update Natom like AddAtom does.
+      if (lesMasks_[i].Nselected() > 0)
+        lesMasks_[i].SetNatoms( lesMasks_[i].back() + 1 );
       mprintf("\t%i atoms in LES copy %u\n", lesMasks_[i].Nselected(), i+1);
       if ( lesMasks_[i].Nselected() != lesMasks_[0].Nselected() ) {
         mprinterr("Error: Currently all LES copies MUST have same # atoms.\n");
