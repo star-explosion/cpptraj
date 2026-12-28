@@ -1,0 +1,56 @@
+name: Compare all unit results against unmodified master
+on:
+  push:
+    branches: ['verify/les-unit-comparison-fdaac11']
+permissions:
+  contents: read
+jobs:
+  serial:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OMP_NUM_THREADS: 1
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: fdaac1196a056257d6bd572f47e9dfc7e85a97eb
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Compare original and candidate unit outcomes including the GIST failure
+        run: |
+          set -eo pipefail
+          test "$(git rev-parse HEAD)" = fdaac1196a056257d6bd572f47e9dfc7e85a97eb
+          test "$(git rev-parse HEAD^)" = 8879402e8c48e97bd2ceff9d156b277284622d34
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'src/Action_LESsplit.cpp\nsrc/Version.h')"
+          git log -2 --format='CONTROL %H %s'
+          git diff --check HEAD^ HEAD
+          g++ --version
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -qq libreadline-dev libbz2-dev zlib1g-dev libnetcdf-dev netcdf-bin libblas-dev liblapack-dev libfftw3-dev libarpack2-dev gfortran
+          ./configure --nobuildlibs -nosanderlib -notng gnu
+          source cpptraj.sh
+          for label in upstream candidate; do
+            if [ "$label" = upstream ]; then
+              git restore --source=HEAD^ -- src/Version.h src/Action_LESsplit.cpp
+              git diff --exit-code HEAD^ -- src unitTests
+            else
+              git restore -- src/Version.h src/Action_LESsplit.cpp
+              git diff --exit-code HEAD -- src unitTests
+            fi
+            grep '^#define CPPTRAJ_INTERNAL' src/Version.h
+            log="$RUNNER_TEMP/$label.log"
+            rc=0
+            make unittest > "$log" 2>&1 || rc=$?
+            echo "CONTROL $label make exit $rc"
+            grep -E 'Unit test (passed|failed)|out of [0-9]+ unit tests|^Error:|  CPPTRAJ: ' "$log" | tee "$RUNNER_TEMP/$label.results" | sed "s/^/RESULT $label /"
+            test "$(grep -cE 'Unit test (passed|failed)' "$log")" -eq 8
+            test -x unitTests/GistEntropyUtils/a.out
+            cp unitTests/GistEntropyUtils/a.out "$RUNNER_TEMP/$label.exe"
+            grep -F 'Does not find correct six NN with n_layers=2.' "$log"
+            grep -F '7 out of 8 unit tests passed (1 failed)' "$log"
+          done
+          diff -u "$RUNNER_TEMP/upstream.results" "$RUNNER_TEMP/candidate.results"
+          echo MATCH all eight unit results including the upstream GIST failure
+          cmp "$RUNNER_TEMP/upstream.exe" "$RUNNER_TEMP/candidate.exe"
+          echo MATCH GIST unit binaries identical
