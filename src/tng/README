@@ -1,4 +1,0 @@
-This is the TNG library bundled with CPPTRAJ. Original source taken from:
-5e67383cea1093de10d89b807c448733  gromacs-2026.1.tar.gz
-The Makefile and CMakeLists.txt files are not part of the original distribution and are intended only to make a library that can be used by cpptraj.
-More details can be found in AUTHORS, COPYING, and INSTALL.
