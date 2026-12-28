@@ -27,11 +27,15 @@ jobs:
           test "$(grep -cF 'float x4 = 0.0;' "$sourcefile")" -eq 1
           sed 's/float x4 = 0\.0;/float x4 = 1.0;/' "$sourcefile" > unit_x.cpp
           sed 's/float w4 = 0\.0;/float w4 = 1.0;/' "$sourcefile" > unit_w.cpp
+          test "$(grep -cF 'Vec3(0.6, 0, 0), 0, 1, 0, w4' "$sourcefile")" -eq 2
+          sed 's/Vec3(0\.6, 0, 0), 0, 1, 0, w4/Vec3(0.6, 0, 0), 1, 0, 0, w4/' "$sourcefile" > voxel.cpp
+          sed 's/Vec3(0\.6, 0, 0), 0, 1, 0, w4/Vec3(0.6, 0, 0), 1, 0, 0, w4/' unit_x.cpp > both.cpp
+          diff -u "$sourcefile" both.cpp || test $? -eq 1
           for cc in g++ clang++; do
             "$cc" --version | head -1
             for opt in -O0 -O3; do
               "$cc" -std=c++11 "$opt" -Isrc -c src/GistEntropyUtils.cpp -o gist.o
-              for mode in original unit_x unit_w; do
+              for mode in original unit_x unit_w voxel both; do
                 file="$mode.cpp"
                 if [[ "$mode" == original ]]; then file="$sourcefile"; fi
                 "$cc" -std=c++11 "$opt" -Isrc "$file" gist.o -o isolated
@@ -39,10 +43,13 @@ jobs:
                 ./isolated > output.txt 2>&1 || rc=$?
                 echo "RESULT $cc $opt $mode exit=$rc"
                 cat output.txt
-                if [[ "$mode" == original ]]; then
+                if [[ "$mode" == original || "$mode" == voxel ]]; then
                   test "$rc" -eq 1
                   grep -Fq 'Does not find correct six NN with n_layers=2.' output.txt
                 elif [[ "$mode" == unit_x ]]; then
+                  test "$rc" -eq 1
+                  grep -Fq "Does not find correct trans NN." output.txt
+                elif [[ "$mode" == both ]]; then
                   test "$rc" -eq 0
                 else
                   test "$rc" -eq 1
