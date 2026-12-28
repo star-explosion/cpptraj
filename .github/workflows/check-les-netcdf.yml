@@ -1,0 +1,151 @@
+name: Measure LESsplit on NetCDF trajectories and check each coordinate
+on:
+  push:
+    branches: ['verify/lessplit-netcdf-9840918']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      OMP_NUM_THREADS: 1
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 98409182649e5a08497b2ba3fa76f4abe56ca5a8
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify sources and configure serial GNU build
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 98409182649e5a08497b2ba3fa76f4abe56ca5a8
+          test "$(git rev-parse HEAD^)" = 8879402e8c48e97bd2ceff9d156b277284622d34
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = src/Action_LESsplit.cpp
+          git diff HEAD^ HEAD
+          git restore --source=HEAD^ -- src/Action_LESsplit.cpp
+          git diff --exit-code HEAD^ -- src
+          g++ --version
+          gfortran --version
+          lscpu | head -24
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -qq libreadline-dev libbz2-dev zlib1g-dev libnetcdf-dev python3-netcdf4
+          ./configure --nobuildlibs -nosanderlib -noarpack -noblas -nolapack -nofftw3 -notng gnu
+          grep -E '^(CXX|CPPTRAJ_LIB|READLINE|DIRECTIVES|LDFLAGS)' config.h
+      - name: Build the parent, then recompile the sole changed unit
+        id: build
+        run: |
+          source cpptraj.sh
+          make -j4 install > "$RUNNER_TEMP/build.log" 2>&1 || { tail -50 "$RUNNER_TEMP/build.log"; exit 1; }
+          tail -10 "$RUNNER_TEMP/build.log"
+          cp bin/cpptraj bin/parent
+          git restore -- src/Action_LESsplit.cpp
+          git diff --exit-code -- src/Action_LESsplit.cpp
+          touch src/Action_LESsplit.cpp
+          set -o pipefail
+          make -j4 install 2>&1 | tee "$RUNNER_TEMP/relink.log"
+          grep -F 'Action_LESsplit' "$RUNNER_TEMP/relink.log"
+          if cmp -s bin/parent bin/cpptraj; then exit 1; fi
+
+      - name: Check NetCDF trajectory I/O and compare both binaries
+        run: |
+          source cpptraj.sh
+          nc-config --version
+          ldd bin/parent | grep libnetcdf
+          ldd bin/cpptraj | grep libnetcdf
+          /usr/bin/python3 -u - <<'PY'
+          import numpy as np, netCDF4 as nc, time, statistics
+          print('ENV',np.__version__,nc.__version__)
+          from collections import Counter
+          from decimal import Decimal
+          from pathlib import Path
+          import os, re, subprocess
+          from tempfile import TemporaryDirectory
+          src=Path("test/Test_LESsplit").resolve()
+          parent=Path("bin/parent").resolve()
+          candidate=Path("bin/cpptraj").resolve()
+          def readflag(name):
+              text=(src/'lesparm').read_text()
+              raw=text.split('%FLAG '+name,1)[1].split('%FLAG',1)[0]
+              return [int(token) for line in raw.splitlines() if not line.startswith('%') for token in line.split()]
+          copies=readflag('LES_CNUM')
+          n=readflag('POINTERS')[0]
+          print('INPUT topology',n,len(copies),Counter(copies))
+          assert len(copies)==n and set(copies)=={0,1,2,3}
+          def decode(raw,n):
+              lines=raw.splitlines()[1:]
+              height=(3*n+9)//10
+              assert len(lines)==5*height,(len(lines),height)
+              frames=[]
+              for j in range(5):
+                  coords=[]
+                  for line in lines[j*height:(j+1)*height]:
+                      assert len(line)%8==0
+                      for pos in range(0,len(line),8):
+                          value=Decimal(line[pos:pos+8].decode())*1000
+                          assert value==int(value)
+                          coords.append(int(value))
+                  assert len(coords)==3*n
+                  frames.append(coords)
+              return frames
+          frames=decode((src/'run0.crd').read_bytes(),n)
+
+          original=np.asarray(frames,dtype='float64').reshape(5,n,3)/1000
+          copies=np.asarray(copies)
+          def readxyz(name):
+              with nc.Dataset(name,'r') as f:
+                  assert f.Conventions=='AMBER',f.Conventions
+                  f.set_auto_mask(False)
+                  return f.variables['coordinates'][:]
+          def run(exe,control):
+              start=time.perf_counter_ns()
+              p=subprocess.run([exe,'-i',control],cwd=w,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=90)
+              dt=(time.perf_counter_ns()-start)*1e-6
+              assert p.returncode==0 and 'Error:' not in p.stdout,p.stdout[-2400:]
+              return dt,p.stdout
+          with TemporaryDirectory() as space:
+              w=Path(space)
+              for name in ('lesparm','run0.crd'):(w/name).symlink_to(src/name)
+              for count in (5,100,500):
+                  rounds=count//5
+                  (w/'make.in').write_text('parm lesparm\n'+'trajin run0.crd\n'*rounds+'trajout input.nc netcdf\nrun\n')
+                  run(parent,'make.in')
+                  data=readxyz(w/'input.nc')
+                  assert data.shape==(count,n,3) and data.dtype==np.float32
+                  np.testing.assert_array_equal(data,np.tile(original.astype('f4'),(rounds,1,1)))
+                  expected={f'split.nc.{k-1}':data[:,(copies==0)|(copies==k),:] for k in (1,2,3)}
+                  expected['avg.nc']=np.mean(list(expected.values()),axis=0,dtype='float64').astype('f4')
+                  assert all(item.shape==(count,4049,3) for item in expected.values())
+                  print('INPUT',count,'frames from',rounds,'repeats',data.shape)
+                  (w/'les.in').write_text('parm lesparm\ntrajin input.nc\nlessplit out split.nc average avg.nc netcdf\nrun\n')
+                  times=[[],[]]
+                  ref={}
+                  for r in range(12):
+                      for i in (r%2,1-r%2):
+                          dt,log=run([parent,candidate][i],'les.in')
+                          assert log.count('4049 atoms in LES copy')==3,log[-1800:]
+                          for name,target in expected.items():
+                              path=w/name
+                              assert path.is_file(),(name,list(w.iterdir()),log[-1500:])
+                              raw=path.read_bytes()
+                              if r==0:
+                                  if i==0:ref[name]=raw
+                                  np.testing.assert_array_equal(readxyz(path),target)
+                              assert raw==ref[name],(name,count,i,r)
+                              path.unlink()
+                          if r>=2:times[i].append(dt)
+                  a,b=map(statistics.median,times)
+                  print('RESULT',count,'ms',round(a,3),round(b,3),'wins',sum(x>y for x,y in zip(*times)),'of',len(times[0]))
+                  print('SAMPLES',count,[list(map(lambda x:round(x,3),t))for t in times])
+                  print('MATCH',count,'frames, 4 files per command, 24 commands,',count*4049*3*4,'components per command')
+                  (w/'input.nc').unlink()
+          PY
+      - name: Run upstream regression and require both comparisons
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          source cpptraj.sh
+          cd test/Test_LESsplit
+          bash RunTest.sh 2>&1 | tee "$RUNNER_TEMP/test.log"
+          grep -F 'All 2 comparisons passed.' "$RUNNER_TEMP/test.log"
