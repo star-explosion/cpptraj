@@ -1,0 +1,140 @@
+name: Validate LES split coordinates and averages against independent MPI references
+on:
+  push:
+    branches: ['verify/lessplit-mpi-world-9840918']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      OMP_NUM_THREADS: 1
+      OMPI_MCA_rmaps_base_oversubscribe: "1"
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 98409182649e5a08497b2ba3fa76f4abe56ca5a8
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify sources and configure MPI GNU build
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 98409182649e5a08497b2ba3fa76f4abe56ca5a8
+          test "$(git rev-parse HEAD^)" = 8879402e8c48e97bd2ceff9d156b277284622d34
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = src/Action_LESsplit.cpp
+          git diff HEAD^ HEAD
+          git restore --source=HEAD^ -- src/Action_LESsplit.cpp
+          git diff --exit-code HEAD^ -- src
+          g++ --version
+          gfortran --version
+          lscpu | head -24
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -qq libreadline-dev libbz2-dev zlib1g-dev openmpi-bin libopenmpi-dev
+          mpirun.openmpi --version
+          export MPICC=mpicc.openmpi MPICXX=mpicxx.openmpi MPIF90=mpifort.openmpi
+          ./configure -mpi --nobuildlibs -nonetcdf -nosanderlib -noarpack -noblas -nolapack -nofftw3 -notng gnu
+          grep -E '^(CXX|CPPTRAJ_LIB|READLINE|DIRECTIVES|LDFLAGS)' config.h
+      - name: Build the parent, then recompile the sole changed unit
+        id: build
+        run: |
+          source cpptraj.sh
+          make -j4 install > "$RUNNER_TEMP/build.log" 2>&1 || { tail -50 "$RUNNER_TEMP/build.log"; exit 1; }
+          tail -10 "$RUNNER_TEMP/build.log"
+          cp bin/cpptraj.MPI bin/parent
+          git restore -- src/Action_LESsplit.cpp
+          git diff --exit-code -- src/Action_LESsplit.cpp
+          touch src/Action_LESsplit.cpp
+          set -o pipefail
+          make -j4 install 2>&1 | tee "$RUNNER_TEMP/relink.log"
+          grep -F 'Action_LESsplit' "$RUNNER_TEMP/relink.log"
+          if cmp -s bin/parent bin/cpptraj.MPI; then exit 1; fi
+      - name: Check each copy and average against the source topology and frames
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          source cpptraj.sh
+          python3 -u - <<'PY'
+          from collections import Counter
+          from decimal import Decimal
+          from pathlib import Path
+          import os, re, subprocess
+          from tempfile import TemporaryDirectory
+          src=Path("test/Test_LESsplit").resolve()
+          parent=Path("bin/parent").resolve()
+          candidate=Path("bin/cpptraj.MPI").resolve()
+          def readflag(name):
+              text=(src/'lesparm').read_text()
+              raw=text.split('%FLAG '+name,1)[1].split('%FLAG',1)[0]
+              return [int(token) for line in raw.splitlines() if not line.startswith('%') for token in line.split()]
+          copies=readflag('LES_CNUM')
+          n=readflag('POINTERS')[0]
+          print('INPUT topology',n,len(copies),Counter(copies))
+          assert len(copies)==n and set(copies)=={0,1,2,3}
+          def decode(raw,n):
+              lines=raw.splitlines()[1:]
+              height=(3*n+9)//10
+              assert len(lines)==5*height,(len(lines),height)
+              frames=[]
+              for j in range(5):
+                  coords=[]
+                  for line in lines[j*height:(j+1)*height]:
+                      assert len(line)%8==0
+                      for pos in range(0,len(line),8):
+                          value=Decimal(line[pos:pos+8].decode())*1000
+                          assert value==int(value)
+                          coords.append(int(value))
+                  assert len(coords)==3*n
+                  frames.append(coords)
+              return frames
+          frames=decode((src/'run0.crd').read_bytes(),n)
+          expected={}
+          for k in (1,2,3):
+              positions=[3*i+offset for i,v in enumerate(copies) if v==0 or v==k for offset in (0,1,2)]
+              assert len(positions)==3*4049
+              expected['splittraj.'+str(k-1)]=[[row[i] for i in positions] for row in frames]
+          # Sum in thousandths of an angstrom, then round to the nearest thousandth.
+          # An average of three integers can never be halfway between two integers.
+          expected['avg.crd']=[[(a+b+c+1)//3 for a,b,c in zip(*rows,strict=True)] for rows in zip(*expected.values(),strict=True)]
+          assert decode((src/'splittraj.0.save').read_bytes(),4049)==expected['splittraj.0']
+          assert decode((src/'avg.crd.save').read_bytes(),4049)==expected['avg.crd']
+          print('CHECK independent reference matches both upstream golden files')
+          baseline=None
+          for ranks in (1,2,3,5):
+              for exe in (parent,candidate):
+                  with TemporaryDirectory() as tmp:
+                      w=Path(tmp)
+                      for name in ('lesparm','run0.crd'):(w/name).symlink_to(src/name)
+                      (w/'les.in').write_text('parm lesparm\ntrajin run0.crd\nlessplit out splittraj average avg.crd\n')
+                      result=subprocess.run(['mpirun.openmpi','-n',str(ranks),str(exe),'-i','les.in'],cwd=w,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=60)
+                      print('INPUT ranks',ranks,exe.name,'exit',result.returncode)
+                      if result.returncode or 'Error:' in result.stdout:
+                          print(result.stdout[-2200:])
+                          raise RuntimeError('MPI command failed')
+                      world=re.findall(r'Running on (\d+) processes\.',result.stdout)
+                      split=[(int(i),int(nf)) for i,nf in re.findall(r'Process (\d+) will handle (\d+) frames\.',result.stdout)]
+                      print('CHECK world',world,'distribution',split)
+                      assert world==[str(ranks)],result.stdout[-1800:]
+                      assert [i for i,nf in split]==list(range(ranks)) and sum(nf for i,nf in split)==5 and all(nf>0 for i,nf in split),result.stdout[-1800:]
+                      if ranks==2 and exe==candidate:
+                          print('\n'.join(l for l in result.stdout.splitlines() if any(k in l.lower() for k in ['process','parallel','mpi','frames','thread','les copy'])))
+                      outputs={name:(w/name).read_bytes() for name in expected}
+                      assert all(outputs.values())
+                      if baseline is None:baseline=outputs
+                      for name,raw in outputs.items():
+                          arr=decode(raw,4049)
+                          assert arr==expected[name],(name,ranks,exe.name)
+                          assert raw==baseline[name],(ranks,name,'bytes differ')
+                      print('CHECK',ranks,exe.name,'all four files byte-identical, all',4*4049*3*5,'coordinate components correct')
+          PY
+      - name: Verify upstream tests with two MPI processes
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          set -o pipefail
+          source cpptraj.sh
+          cd test/Test_LESsplit
+          export DO_PARALLEL="mpirun.openmpi -n 2"
+          export N_THREADS=2
+          bash RunTest.sh mpi 2>&1 | tee "$RUNNER_TEMP/test-mpi.log"
+          grep -F 'All 2 comparisons passed.' "$RUNNER_TEMP/test-mpi.log"
