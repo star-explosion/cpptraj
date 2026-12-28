@@ -1,0 +1,61 @@
+name: Check the LES mask change with the serial long regression suite
+on:
+  push:
+    branches: ['verify/les-serial-long-9840918']
+permissions:
+  contents: read
+jobs:
+  serial:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      OMP_NUM_THREADS: 1
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 98409182649e5a08497b2ba3fa76f4abe56ca5a8
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check the exact submission and build the serial executable
+        run: |
+          set -eo pipefail
+          test "$(git rev-parse HEAD)" = 98409182649e5a08497b2ba3fa76f4abe56ca5a8
+          test "$(git rev-parse HEAD^)" = 8879402e8c48e97bd2ceff9d156b277284622d34
+          test "$(git diff --name-only HEAD^ HEAD)" = src/Action_LESsplit.cpp
+          git log -2 --format='CONTROL %H %s'
+          git diff --check HEAD^ HEAD
+          g++ --version
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -qq libreadline-dev libbz2-dev zlib1g-dev libnetcdf-dev netcdf-bin libblas-dev liblapack-dev libfftw3-dev libarpack2-dev gfortran
+          ./configure --nobuildlibs -nosanderlib -notng gnu
+          source cpptraj.sh
+          make -j4 install > "$RUNNER_TEMP/build.log" 2>&1 || { tail -60 "$RUNNER_TEMP/build.log"; exit 1; }
+          tail -6 "$RUNNER_TEMP/build.log"
+          test "$(realpath "$(command -v cpptraj)")" = "$(realpath bin/cpptraj)"
+          cpptraj --defines
+          git diff --exit-code -- src/Action_LESsplit.cpp
+      - name: Run the upstream serial test target with long cases
+        run: |
+          set -eo pipefail
+          source cpptraj.sh
+          cd test
+          rc=0
+          make test.showerrors > "$RUNNER_TEMP/regression.log" 2>&1 || rc=$?
+          tail -60 "$RUNNER_TEMP/regression.log"
+          grep -Ei 'LES split/average|out of [0-9]+ (comparisons|tests)|tests skipped|failed|warnings|error:|Skipped tests' "$RUNNER_TEMP/regression.log" | tail -55 | sed 's/^/RESULT /' || true
+          echo "CONTROL suite return $rc"
+          ls -l Test_LESsplit
+          grep -A6 'LES split/average test' "$RUNNER_TEMP/regression.log" | sed 's/^/MATCH /' || true
+          test -s Test_LESsplit/splittraj.0
+          test -s Test_LESsplit/avg.crd
+          for f in splittraj.0 avg.crd; do if cmp -s Test_LESsplit/$f.save Test_LESsplit/$f; then echo MATCH $f exact; else echo CONTROL $f see numerical comparisons; fi; done
+          test "$rc" -eq 0
+      - name: Run the project unit tests
+        if: always()
+        run: |
+          set -eo pipefail
+          test -x bin/cpptraj
+          source cpptraj.sh
+          make unittest 2>&1 | tee "$RUNNER_TEMP/unit.log"
+          tail -18 "$RUNNER_TEMP/unit.log" | sed 's/^/CHECK /'
