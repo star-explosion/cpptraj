@@ -1,0 +1,184 @@
+name: Compare independent Release builds on the original LES input
+on:
+  push:
+    branches: ['verify/les-cmake-separate-fdaac11']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    env:
+      OMP_NUM_THREADS: 1
+      OPENBLAS_NUM_THREADS: 1
+      LC_ALL: C
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: fdaac1196a056257d6bd572f47e9dfc7e85a97eb
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify both revisions and select system NetCDF
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = fdaac1196a056257d6bd572f47e9dfc7e85a97eb
+          test "$(git rev-parse HEAD^)" = 8879402e8c48e97bd2ceff9d156b277284622d34
+          git log -2 --format=%H
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'src/Action_LESsplit.cpp\nsrc/Version.h')"
+          git diff --check HEAD^ HEAD
+          cat /etc/os-release
+          src=/etc/apt/sources.list.d/ubuntu.sources
+          if ! test -s "$src"; then src=/etc/apt/sources.list; fi
+          test -s "$src"
+          opts=(-o "Dir::Etc::sourcelist=$src" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+          sudo timeout 130 apt-get "${opts[@]}" update
+      - name: Install build dependencies from Ubuntu
+        run: |
+          set -euo pipefail
+          src=/etc/apt/sources.list.d/ubuntu.sources
+          if ! test -s "$src"; then src=/etc/apt/sources.list; fi
+          opts=(-o "Dir::Etc::sourcelist=$src" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+          sudo timeout 175 apt-get "${opts[@]}" install -y --no-install-recommends cmake ninja-build gfortran libreadline-dev libbz2-dev zlib1g-dev libnetcdf-dev libblas-dev liblapack-dev libfftw3-dev libarpack2-dev
+          /usr/bin/cmake --version
+          g++ --version
+          nc-config --version
+          grep -m1 'model name' /proc/cpuinfo
+      - name: Build both unmodified cpptraj executables in Release mode
+        id: build
+        run: |
+          set -euo pipefail
+          for tag in parent candidate; do
+            if [ "$tag" = parent ]; then rev=HEAD^; ver=V7.17.3; else rev=HEAD; ver=V7.17.4; fi
+            git restore --source="$rev" -- src/Action_LESsplit.cpp src/Version.h
+            git diff --exit-code "$rev" -- src include test/Test_LESsplit
+            /usr/bin/cmake -S . -B "build-$tag" -G Ninja -DCOMPILER=GNU -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX="$PWD/install" -DUSE_TNG=FALSE -DINSTALL_HEADERS=FALSE -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+              -DNetCDF_LIBRARIES_C="$(realpath "$(gcc -print-file-name=libnetcdf.so)")" -DNetCDF_INCLUDES="/usr/include"
+            /usr/bin/cmake --build "build-$tag" --target cpptraj --parallel 4 > "$tag-build.log" 2>&1 || { tail -65 "$tag-build.log"; exit 1; }
+            grep 'Action_LESsplit.cpp' "$tag-build.log"
+            tail -4 "$tag-build.log"
+            exe="build-$tag/src/cpptraj"
+            test -x "$exe"
+            cp "$exe" "$tag"
+            "./$tag" --version 2>&1 | tee "$tag-version.txt"
+            grep -F "$ver" "$tag-version.txt"
+            git diff --exit-code "$rev" -- src/Action_LESsplit.cpp src/Version.h test/Test_LESsplit
+            cp "build-$tag/compile_commands.json" "$tag-cmds.json"
+          done
+          git diff --exit-code HEAD -- src/Action_LESsplit.cpp src/Version.h
+          python3 - <<'PY'
+          import json
+          def flags(name):
+              result, = [d['command'] for d in json.load(open(name+'-cmds.json')) if d['file'].endswith('/Action_LESsplit.cpp')]
+              return result.replace('/build-'+name+'/', '/build/')
+          print("FLAGS",flags("candidate"))
+          assert flags("parent")==flags("candidate")
+          PY
+      - name: Run the unaltered repository LES test with each build
+        run: |
+          set -euo pipefail
+          export CPPTRAJHOME="$PWD"
+          for tag in parent candidate; do
+            (cd test/Test_LESsplit && bash RunTest.sh -cpptraj "$CPPTRAJHOME/$tag") 2>&1 | tee "$tag-test.log"
+            grep -F 'All 2 comparisons passed.' "$tag-test.log"
+          done
+      - name: Compare each of the four outputs and time the exact RunTest input
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          export CPPTRAJHOME="$PWD"
+          python3 -u - <<'PY'
+          from collections import Counter
+          from decimal import Decimal
+          from pathlib import Path
+          import os, re, subprocess
+          src=Path("test/Test_LESsplit").resolve()
+          def readflag(name):
+              text=(src/'lesparm').read_text()
+              raw=text.split('%FLAG '+name,1)[1].split('%FLAG',1)[0]
+              return [int(token) for line in raw.splitlines() if not line.startswith('%') for token in line.split()]
+          copies=readflag('LES_CNUM')
+          n=readflag('POINTERS')[0]
+          print('INPUT topology',n,len(copies),Counter(copies))
+          assert len(copies)==n and set(copies)=={0,1,2,3}
+          def decode(raw,n):
+              lines=raw.splitlines()[1:]
+              height=(3*n+9)//10
+              assert len(lines)==5*height,(len(lines),height)
+              frames=[]
+              for j in range(5):
+                  coords=[]
+                  for line in lines[j*height:(j+1)*height]:
+                      assert len(line)%8==0
+                      for pos in range(0,len(line),8):
+                          value=Decimal(line[pos:pos+8].decode())*1000
+                          assert value==int(value)
+                          coords.append(int(value))
+                  assert len(coords)==3*n
+                  frames.append(coords)
+              return frames
+          frames=decode((src/'run0.crd').read_bytes(),n)
+          expected={}
+          for k in (1,2,3):
+              positions=[3*i+offset for i,v in enumerate(copies) if v==0 or v==k for offset in (0,1,2)]
+              assert len(positions)==3*4049
+              expected['splittraj.'+str(k-1)]=[[row[i] for i in positions] for row in frames]
+          # Sum in thousandths of an angstrom, then round to the nearest thousandth.
+          # An average of three integers can never be halfway between two integers.
+          expected['avg.crd']=[[(a+b+c+1)//3 for a,b,c in zip(*rows,strict=True)] for rows in zip(*expected.values(),strict=True)]
+          assert decode((src/'splittraj.0.save').read_bytes(),4049)==expected['splittraj.0']
+          assert decode((src/'avg.crd.save').read_bytes(),4049)==expected['avg.crd']
+          print('CHECK independent reference matches both upstream golden files')
+          import random,time,statistics as st,itertools
+          parent=Path('parent').resolve()
+          candidate=Path('candidate').resolve()
+          root=Path('measure').resolve()
+          root.mkdir()
+          for path in ('lesparm','run0.crd'):
+              (root/path).symlink_to(src/path)
+          official=(src/'RunTest.sh').read_text().split('cat > les.in <<EOF\n',1)[1].split('EOF',1)[0]
+          assert official=='parm lesparm\ntrajin run0.crd\nlessplit out splittraj average avg.crd\n'
+          print('INPUT',repr(official))
+          print('CHECK counts',[(k,sum(x in (0,k)for x in copies))for k in (1,2,3)])
+          print('CHECK full mask scan cost',sum(len(expected[k][0])//3*(len(expected[k][0])//3-1)//2 for k in ('splittraj.0','splittraj.1','splittraj.2')))
+          # Repeat the parent as a timing control, in each of the six execution orders.
+          binaries=[parent,candidate,parent]
+          orders=list(itertools.permutations(range(3)))*3
+          random.Random(13).shuffle(orders)
+          for mode in ('both','split','average'):
+              command={'both':official,'split':official.replace(' average avg.crd',''),'average':official.replace('out splittraj ','')}[mode]
+              (root/'les.in').write_text(command)
+              names={x for x in expected if mode=='both' or x.startswith('avg')==(mode=='average')}
+              outputs={}
+              count=0
+              times=[[],[],[]]
+              for triplet,order in enumerate([(0,1,2)]+orders):
+                  for index in order:
+                      exe=binaries[index]
+                      for filename in names:
+                          (root/filename).unlink(missing_ok=True)
+                      start=time.perf_counter_ns()
+                      result=subprocess.run([str(exe),'-i','les.in'],cwd=root,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=30)
+                      elapsed=(time.perf_counter_ns()-start)/1e6
+                      assert result.returncode==0 and b'Error:' not in result.stdout,result.stdout[-1900:]
+                      version=b'V7.17.4' if index==1 else b'V7.17.3'
+                      assert version in result.stdout,result.stdout[:350]
+                      actual={p.name for p in root.iterdir() if p.name not in ('les.in','run0.crd','lesparm')}
+                      assert actual==names,(actual,names)
+                      for filename in names:
+                          raw=(root/filename).read_bytes()
+                          if filename not in outputs:
+                              assert decode(raw,4049)==expected[filename],filename
+                              outputs[filename]=raw
+                          assert raw==outputs[filename],(mode,index,filename)
+                          count+=1
+                      if triplet:times[index].append(elapsed)
+              for filename in names:(root/filename).unlink()
+              print('MATCH',mode,len(times[0]),'triples',count,'text outputs, coordinates and order equal',sorted((k,len(b))for k,b in outputs.items()))
+              print('TIMES',mode,[[round(x,4) for x in col] for col in times])
+              baseline=[(x+y)*0.5 for x,y in zip(times[0],times[2])]
+              diffs=[u-v for u,v in zip(baseline,times[1])]
+              gains=[100*(1-v/u)for u,v in zip(baseline,times[1])]
+              print('RESULT',mode,'median ms A, B, A-repeat:',[round(st.median(t),4)for t in times],'paired median ms saved',round(st.median(diffs),4),'percent saved',round(st.median(gains),3),'wins vs averaged A',sum(x>0 for x in diffs),'of',len(diffs),'median abs A-A ms',round(st.median([abs(x-y)for x,y in zip(times[0],times[2])]),4))
+          print('PASS 171 complete cpptraj commands, 456 outputs matched including warmups')
+          PY
