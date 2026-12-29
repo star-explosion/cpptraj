@@ -1,0 +1,178 @@
+name: Compare LES outputs for ParmEd and AmberClassic inputs
+on:
+  push:
+    branches: ['verify/les-public-inputs-fdaac11']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      OMP_NUM_THREADS: 1
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: fdaac1196a056257d6bd572f47e9dfc7e85a97eb
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify sources and configure serial GNU build
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = fdaac1196a056257d6bd572f47e9dfc7e85a97eb
+          test "$(git rev-parse HEAD^)" = 8879402e8c48e97bd2ceff9d156b277284622d34
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'src/Action_LESsplit.cpp\nsrc/Version.h')"
+          git diff HEAD^ HEAD
+          git restore --source=HEAD^ -- src/Action_LESsplit.cpp src/Version.h
+          git diff --exit-code HEAD^ -- src
+          g++ --version
+          gfortran --version
+          lscpu | head -24
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -qq libreadline-dev libbz2-dev zlib1g-dev libnetcdf-dev netcdf-bin python3-netcdf4 libblas-dev liblapack-dev libfftw3-dev libarpack2-dev gfortran
+          ./configure --nobuildlibs -nosanderlib -notng gnu
+          grep -E '^(CXX|CPPTRAJ_LIB|READLINE|DIRECTIVES|LDFLAGS)' config.h
+      - name: Build the parent and revision and compare make depend
+        id: build
+        run: |
+          source cpptraj.sh
+          make -C src depend > "$RUNNER_TEMP/deps.log"
+          git diff HEAD^ -- src/cpptrajdepend 'src/*/*depend' > "$RUNNER_TEMP/parent-deps.diff"
+          echo "CONTROL upstream dependency diff bytes $(wc -c < "$RUNNER_TEMP/parent-deps.diff")"
+          git diff --stat HEAD^ -- src/cpptrajdepend 'src/*/*depend'
+          make -j4 install > "$RUNNER_TEMP/build.log" 2>&1 || { tail -50 "$RUNNER_TEMP/build.log"; exit 1; }
+          tail -10 "$RUNNER_TEMP/build.log"
+          cp bin/cpptraj bin/parent
+          git restore -- src/Action_LESsplit.cpp src/Version.h
+          git diff --exit-code -- src/Action_LESsplit.cpp src/Version.h
+          touch src/Action_LESsplit.cpp src/Version.h
+          bin/parent --version 2>&1 | grep -F 'V7.17.3'
+          make -C src depend >> "$RUNNER_TEMP/deps.log"
+          git diff HEAD -- src/cpptrajdepend 'src/*/*depend' > "$RUNNER_TEMP/candidate-deps.diff"
+          echo "CONTROL candidate dependency diff bytes $(wc -c < "$RUNNER_TEMP/candidate-deps.diff")"
+          diff -u "$RUNNER_TEMP/parent-deps.diff" "$RUNNER_TEMP/candidate-deps.diff"
+          echo 'MATCH make depend produces identical dependency files'
+          git restore -- src/cpptrajdepend 'src/*/*depend'
+          set -o pipefail
+          make -j4 install 2>&1 | tee "$RUNNER_TEMP/relink.log"
+          grep -F 'Action_LESsplit' "$RUNNER_TEMP/relink.log"
+          bin/cpptraj --version 2>&1 | grep -F 'V7.17.4'
+          git diff --exit-code HEAD -- src/Action_LESsplit.cpp src/Version.h
+          echo 'MATCH V7.17.3 to V7.17.4'
+          if cmp -s bin/parent bin/cpptraj; then exit 1; fi
+
+      - name: Fetch archived LES tests at pinned revisions from GitHub
+        run: |
+          set -euo pipefail
+          mkdir -p fixtures/{4lzt,pme,6o2h}
+          pm='https://raw.githubusercontent.com/ParmEd/ParmEd/ea32b47be30766c692d3079ee461cd0e7ad04374/test/files'
+          am='https://raw.githubusercontent.com/Amber-MD/AmberClassic/bb75e83313e7ae73da4b520d6122fe4752bd1762/test'
+          curl -fsSL --retry 3 "$pm/4lzt.les.parm7" -o fixtures/4lzt/les.parm7
+          curl -fsSL --retry 3 "$pm/4lzt.les.rst7" -o fixtures/4lzt/coords.rst7
+          curl -fsSL --retry 3 "$am/LES/LES.prmtop.save" -o fixtures/pme/les.parm7
+          curl -fsSL --retry 3 "$am/LES/LES.crd.save" -o fixtures/pme/coords.rst7
+          curl -fsSL --retry 3 "$am/LES_xray/6o2h/6o2h_LES.parm7" -o fixtures/6o2h/les.parm7
+          curl -fsSL --retry 3 "$am/LES_xray/6o2h/les1_001.min1.x" -o fixtures/6o2h/coords.ncrst
+          test "$(stat -c %s fixtures/4lzt/les.parm7)" = 1018354
+          test "$(stat -c %s fixtures/4lzt/coords.rst7)" = 89585
+          test "$(stat -c %s fixtures/pme/les.parm7)" = 335150
+          test "$(stat -c %s fixtures/pme/coords.rst7)" = 105004
+          test "$(stat -c %s fixtures/6o2h/les.parm7)" = 1296879
+          test "$(stat -c %s fixtures/6o2h/coords.ncrst)" = 62700
+      - name: Check split and averaged coordinates, uneven copy diagnostics and full CLI timings
+        run: |
+          source cpptraj.sh
+          /usr/bin/python3 -u - <<'PY'
+          from pathlib import Path
+          import collections, os, re, time, subprocess, statistics
+          import numpy as np
+          import netCDF4 as nc
+          print('ENV',np.__version__,nc.__version__)
+          root=Path.cwd()
+          exes=[root/'bin/parent',root/'bin/cpptraj']
+          def section(top,name):
+              lines=top.split('%FLAG '+name,1)[1].split('%FLAG',1)[0].splitlines()
+              return np.array([int(t) for l in lines if not l.startswith('%') for t in l.split()])
+          def xyz(path):
+              with nc.Dataset(path) as d:
+                  d.set_auto_mask(False)
+                  return d.variables['coordinates'][:].reshape(-1,3)
+          def run(i,w):
+              t=time.perf_counter_ns()
+              p=subprocess.run([exes[i],'-i','les.in'],cwd=w,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
+              return p.returncode,(time.perf_counter_ns()-t)*1e-6,p.stdout
+          def outputs(w):
+              return sorted(p.name for p in w.iterdir() if p.name.startswith(('avg.nc','split.nc')))
+          def check(case):
+              w=root/'fixtures'/case
+              top=(w/'les.parm7').read_text()
+              n=int(section(top,'POINTERS')[0])
+              copies=section(top,'LES_CNUM')
+              assert len(copies)==n and copies.min()>=0 and copies.max()>0
+              print('INPUT',case,n,collections.Counter(copies.tolist()))
+              count=int(copies.max())
+              masks=[(copies==0)|(copies==i+1) for i in range(count)]
+              sizes=[int(m.sum()) for m in masks]
+              print('SIZES',case,sizes,'comparisons',sum(s*(s-1)//2 for s in sizes))
+              traj='coords.ncrst' if case=='6o2h' else 'coords.rst7'
+              (w/'les.in').write_text('parm les.parm7\ntrajin '+traj+'\nlessplit out split.nc average avg.nc netcdf\nrun\n')
+              if len(set(sizes))>1:
+                  summaries=[]
+                  for i in (0,1):
+                      code,_,log=run(i,w)
+                      diag=[l.strip()for l in log.splitlines()if 'Error:' in l or 'atoms in LES copy' in l]
+                      print('UNEQUAL',case,i,code,diag,outputs(w))
+                      assert 'Error: Currently all LES copies MUST have same # atoms.' in log,log[-1900:]
+                      assert not outputs(w)
+                      summaries.append((code,diag))
+                  assert summaries[0]==summaries[1]
+                  return 'rejected'
+              if case=='6o2h':
+                  original=xyz(w/traj)
+              else:
+                  raw=(w/traj).read_text().splitlines()
+                  assert int(raw[1].split()[0])==n
+                  original=np.array([float(l[i:i+12]) for l in raw[2:2+(3*n+5)//6] for i in range(0,len(l),12) if l[i:i+12].strip()]).reshape(-1,3)
+              assert original.shape==(n,3)
+              expected={f'split.nc.{i}':original[m].astype('f4') for i,m in enumerate(masks)}
+              avg=np.zeros((sizes[0],3),dtype='f8')
+              for m in masks: avg+=original[m]
+              expected['avg.nc']=(avg/count).astype('f4')
+              samples=[[],[]]
+              baseline={}
+              for r in range(22):
+                  for i in (r%2,1-r%2):
+                      code,t,log=run(i,w)
+                      assert code==0 and 'Error:' not in log and log.count('atoms in LES copy')==count,log[-2100:]
+                      assert outputs(w)==sorted(expected),(outputs(w),log[-1700:])
+                      if r>=2:samples[i].append(t)
+                      for name in expected:
+                          path=w/name
+                          raw=path.read_bytes()
+                          version=[b'V7.17.3',b'V7.17.4'][i]
+                          assert raw.count(version)==1
+                          if r==0:
+                              actual=xyz(path)
+                              with nc.Dataset(path) as ds:
+                                  assert ds.getncattr('programVersion')==version.decode()
+                              np.testing.assert_array_equal(actual,expected[name])
+                              print('CHECK',case,i,name,actual.size,len(raw))
+                              if i==0:baseline[name]=raw
+                          assert raw.replace(version,b'V7.17.3')==baseline[name],name
+                          path.unlink()
+              a,b=map(statistics.median,samples)
+              wins=sum(x>y for x,y in zip(*samples))
+              print('SAMPLES',case,[[round(v,4)for v in group]for group in samples])
+              print('RESULT',case,'median ms',round(a,4),round(b,4),'wins',wins,'of 20','checked components per version',sum(x.size for x in expected.values()))
+              return 'matched'
+          results={}
+          for name in ('pme','4lzt','6o2h'):
+              try:
+                  results[name]=check(name)
+              except Exception as err:
+                  print('FAILED',name,type(err).__name__,str(err)[:2200])
+          print('SUMMARY',results)
+          assert results.get('pme')=='rejected' and results.get('4lzt')=='matched' and len(results)==3
+          PY
