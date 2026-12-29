@@ -1,0 +1,181 @@
+name: Check LES trajectories through the pytraj shared library
+on:
+  push:
+    branches: ['verify/les-pytraj-fdaac11']
+permissions:
+  contents: read
+jobs:
+  pytraj:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    defaults:
+      run:
+        shell: bash -l {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: fdaac1196a056257d6bd572f47e9dfc7e85a97eb
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Amber-MD/pytraj
+          ref: e55b23b82c45fb5e551e4442f2832dfed55ee4e3
+          path: pytraj
+          persist-credentials: false
+      - name: Verify the two source revisions and the Python interface
+        run: |
+          set -eo pipefail
+          git log -2 --format='%H %s'
+          git -C pytraj log -1 --format='%H %s'
+          test "$(git rev-parse HEAD)" = fdaac1196a056257d6bd572f47e9dfc7e85a97eb
+          test "$(git rev-parse HEAD^)" = 8879402e8c48e97bd2ceff9d156b277284622d34
+          test "$(git -C pytraj rev-parse HEAD)" = e55b23b82c45fb5e551e4442f2832dfed55ee4e3
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'src/Action_LESsplit.cpp\nsrc/Version.h')"
+          git diff --check HEAD^ HEAD
+      - name: Use the upstream conda environment
+        uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb
+        with:
+          miniforge-version: latest
+          auto-update-conda: true
+          channels: conda-forge
+          channel-priority: strict
+          environment-file: devtools/ci/environment.yml
+          activate-environment: cpptraj-ci
+      - name: Build the shared OpenMP libraries with the upstream configure flags
+        run: |
+          set -eo pipefail
+          export PATH="$CONDA_PREFIX/bin:$HOME/bin:$PATH"
+          export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$HOME/lib:$LD_LIBRARY_PATH"
+          python --version
+          python -c 'import Cython, numpy; print(Cython.__version__,numpy.__version__)'
+          export MAKE_COMMAND="make -j3"
+          git show HEAD^:src/Action_LESsplit.cpp > src/Action_LESsplit.cpp
+          git show HEAD^:src/Version.h > src/Version.h
+          git diff --exit-code HEAD^ -- src
+          ./configure -makeblas --buildlibs -openmp -shared --with-zlib=$CONDA_PREFIX --with-bzlib=$CONDA_PREFIX --with-hdf5=$CONDA_PREFIX --with-netcdf=$CONDA_PREFIX --with-fftw3=$CONDA_PREFIX gnu
+          source cpptraj.sh
+          for tag in base candidate; do
+            if [[ $tag == candidate ]]; then
+              git show HEAD:src/Action_LESsplit.cpp > src/Action_LESsplit.cpp
+              git show HEAD:src/Version.h > src/Version.h
+              git diff --exit-code HEAD -- src/Action_LESsplit.cpp src/Version.h
+            fi
+            mkdir -p "built/$tag"
+            grep CPPTRAJ_INTERNAL_VERSION src/Version.h
+            make -j3 libcpptraj 2>&1 | tee "built/$tag/build.log"
+            grep -F 'Action_LESsplit' "built/$tag/build.log"
+            test -s lib/libcpptraj.so
+            cp -L lib/libcpptraj.so "built/$tag/libcpptraj.so"
+          done
+          if cmp -s built/base/libcpptraj.so built/candidate/libcpptraj.so; then exit 1; fi
+          git diff --exit-code HEAD -- src/Action_LESsplit.cpp src/Version.h test/Test_LESsplit
+      - name: Compile and install the pinned Python bindings
+        id: install
+        run: |
+          set -eo pipefail
+          export PATH="$CONDA_PREFIX/bin:$PATH"
+          export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$LD_LIBRARY_PATH"
+          source cpptraj.sh
+          cd pytraj
+          python setup.py install
+      - name: Exercise the upstream Python test target
+        run: |
+          set -eo pipefail
+          export PATH="$CONDA_PREFIX/bin:$PATH"
+          export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$LD_LIBRARY_PATH"
+          source cpptraj.sh
+          cd pytraj/tests
+          pytest -q --ignore=test_parallel_pmap
+      - name: Validate the actual loaded libraries and LES coordinates from Python
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          set -eo pipefail
+          export PATH="$CONDA_PREFIX/bin:$PATH"
+          export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$LD_LIBRARY_PATH"
+          source cpptraj.sh
+          python -u - <<'PY'
+          from pathlib import Path
+          from decimal import Decimal
+          import os, sys, subprocess as sp, shutil
+          root=Path.cwd()
+          source=root/'test/Test_LESsplit'
+          dest=root/'check-py'
+          dest.mkdir()
+          def values(label):
+              section=(source/'lesparm').read_text().split('%FLAG '+label,1)[1].split('%FLAG',1)[0]
+              return [int(x) for l in section.splitlines() if not l.startswith('%') for x in l.split()]
+          c=values('LES_CNUM')
+          natom=values('POINTERS')[0]
+          assert len(c)==natom and set(c)=={0,1,2,3}
+          def rows(data,n,frames):
+              lines=data.splitlines()[1:]
+              h=(n*3+9)//10
+              assert len(lines)==frames*h,(len(lines),frames,h)
+              result=[]
+              for i in range(frames):
+                  xyz=[]
+                  for line in lines[i*h:i*h+h]:
+                      assert len(line)%8==0
+                      for p in range(0,len(line),8):
+                          x=Decimal(line[p:p+8].decode())*1000
+                          assert x==int(x)
+                          xyz.append(int(x))
+                  assert len(xyz)==n*3
+                  result.append(xyz)
+              return result
+          coords=rows((source/'run0.crd').read_bytes(),natom,5)
+          expected={}
+          for k in [1,2,3]:
+              indices=[3*i+m for i,v in enumerate(c) if v in (0,k) for m in range(3)]
+              assert len(indices)==4049*3
+              expected['splittraj.'+str(k-1)]=[[frame[i] for i in indices] for frame in coords]
+          expected['avg.crd']=[[(a+b+c+1)//3 for a,b,c in zip(*xyz,strict=True)]for xyz in zip(*expected.values(),strict=True)]
+          for key in ['avg.crd','splittraj.0']:
+              assert rows((source/(key+'.save')).read_bytes(),4049,5)==expected[key]
+          runner="""
+          import os,sys
+          from pathlib import Path
+          import pytraj as pt
+          paths={Path(l.split()[-1]).resolve() for l in Path('/proc/self/maps').read_text().splitlines() if '/libcpptraj.so' in l}
+          assert len(paths)==1,paths
+          lib=paths.pop()
+          assert lib.read_bytes()==Path(sys.argv[1]).read_bytes(),lib
+          print('LOADED',pt.__file__,lib,sys.argv[1],flush=True)
+          state=pt.load_cpptraj_state(Path('les.in').read_text())
+          state.run()
+          """
+          cases=[('all','trajin run0.crd',[0,1,2,3,4]),('stride','trajin run0.crd 1 5 2',[0,2,4]),('twice','trajin run0.crd\ntrajin run0.crd',list(range(5))*2)]
+          cache={}
+          count=0
+          for tag in ['base','candidate']:
+              saved=root/'built'/tag/'libcpptraj.so'
+              installed=root/'lib/libcpptraj.so'
+              assert installed.is_file() and saved.is_file() and not installed.samefile(saved)
+              shutil.copyfile(saved,installed)
+              assert installed.read_bytes()==saved.read_bytes()
+              for threads in [1,4]:
+                  for label,trajin,order in cases:
+                      d=dest/f'{tag}-{threads}-{label}'
+                      d.mkdir()
+                      for f in ['lesparm','run0.crd']:
+                          (d/f).symlink_to(source/f)
+                      (d/'les.in').write_text('parm lesparm\n'+trajin+'\nlessplit out splittraj average avg.crd\n')
+                      p=sp.run([sys.executable,'-c',runner,str(saved)],cwd=d,text=True,capture_output=True,timeout=75,env=dict(os.environ,OMP_NUM_THREADS=str(threads),OPENBLAS_NUM_THREADS='1'))
+                      print('RUN',d.name,'exit',p.returncode,flush=True)
+                      if p.returncode or not all((d/f).is_file() for f in expected):
+                          print(p.stdout[-1800:],p.stderr[-1600:],flush=True)
+                      assert p.returncode==0 and 'LOADED' in p.stdout
+                      if label=='all':print(next(x for x in p.stdout.splitlines() if 'LOADED' in x))
+                      for f,xyz in expected.items():
+                          raw=(d/f).read_bytes()
+                          got=rows(raw,4049,len(order))
+                          assert got==[xyz[k]for k in order],(tag,label,threads,f)
+                          assert raw==cache.setdefault((label,f),raw)
+                          count+=1
+                      print('MATCH',tag,threads,label,len(order),'frames x 4 files')
+          assert count==48 and len(cache)==12
+          print('PASS',count,'outputs: source order, copy coordinates, averages, frame order and bytes across 2 libraries and 2 thread counts')
+          PY
+          cmp lib/libcpptraj.so built/candidate/libcpptraj.so
+          git diff --exit-code HEAD -- src/Action_LESsplit.cpp src/Version.h test/Test_LESsplit
