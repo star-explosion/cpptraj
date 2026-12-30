@@ -1,0 +1,206 @@
+name: Measure LES mask setup with fixed per-copy occupancy and varying shared atoms
+on:
+  push:
+    branches: ['verify/les-shared-count-fdaac11']
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'star-explosion/cpptraj'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      OMP_NUM_THREADS: 1
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: fdaac1196a056257d6bd572f47e9dfc7e85a97eb
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify sources and configure serial Clang build
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = fdaac1196a056257d6bd572f47e9dfc7e85a97eb
+          test "$(git rev-parse HEAD^)" = 8879402e8c48e97bd2ceff9d156b277284622d34
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'src/Action_LESsplit.cpp\nsrc/Version.h')"
+          git diff HEAD^ HEAD
+          clang++ --version
+          gfortran --version
+          lscpu | head -24
+          if ! dpkg-query -W -f='${Status}\n' libreadline-dev libbz2-dev zlib1g-dev | grep -c 'install ok installed' | grep -qx 3; then
+            sudo apt-get -o Acquire::Retries=3 update -qq
+            sudo apt-get -o Acquire::Retries=3 install -y -qq libreadline-dev libbz2-dev zlib1g-dev
+          fi
+          ./configure --nobuildlibs -nonetcdf -nosanderlib -noarpack -noblas -nolapack -nofftw3 -notng clang
+          grep -E '^(CXX|CPPTRAJ_LIB|READLINE|DIRECTIVES|LDFLAGS)' config.h
+      - name: Build the full candidate with Clang
+        id: build
+        run: |
+          source cpptraj.sh
+          make -j4 install > "$RUNNER_TEMP/build.log" 2>&1 || { tail -50 "$RUNNER_TEMP/build.log"; exit 1; }
+          tail -10 "$RUNNER_TEMP/build.log"
+      - name: Check all short patterns and measure the extracted mask loops against independent selections
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          source cpptraj.sh
+          python3 -u - <<'PY'
+          import subprocess
+          from pathlib import Path
+          output=['#include "Action_LESsplit.h"', '#include <iostream>', 'typedef std::vector<AtomMask> MaskArray;']
+          for ref,name in [('HEAD^','before'),('HEAD','after')]:
+              src=subprocess.check_output(['git','show',ref+':src/Action_LESsplit.cpp'],text=True)
+              loop=src[src.index('    lesMasks_.clear();'):src.index('      mprintf("\\t%i atoms in LES copy')]
+              assert 'AddSelectedAtom(' in loop if name=='after' else 'AddAtom(' in loop
+              output.append('MaskArray '+name+'(LES_ParmType const& data) { MaskArray lesMasks_;')
+              output.append(loop.replace('setup.Top().LES()','data'))
+              output.append('} return lesMasks_; }')
+          from collections import Counter
+          top=Path("test/Test_LESsplit/lesparm").read_text()
+          block=top.split("%FLAG LES_CNUM",1)[1].split("%FLAG",1)[0]
+          numbers=[int(item) for line in block.splitlines() if not line.startswith("%") for item in line.split()]
+          counts=Counter(numbers)
+          assert set(counts)=={0,1,2,3} and all(counts[0]+counts[k]==4049 for k in (1,2,3))
+          print('INPUT real LES_CNUM',counts)
+          Path('ids.txt').write_text(' '.join(map(str,numbers)))
+          output.append(r"""
+          #include <chrono>
+          #include <fstream>
+          #include <algorithm>
+          #include <iomanip>
+          #include <cstdlib>
+          using Clock = std::chrono::steady_clock;
+          typedef MaskArray (*Build)(LES_ParmType const&);
+          double measure(Build build, LES_ParmType const& data, MaskArray const& expected, int batch) {
+            double ns = 0;
+            for (int it = 0; it < batch; ++it) {
+              const auto start = Clock::now();
+              MaskArray result = build(data);
+              const auto end = Clock::now();
+              ns += std::chrono::duration<double, std::nano>(end - start).count();
+              if (result.size() != expected.size()) std::abort();
+              for (size_t j=0; j<expected.size(); ++j)
+                if (result[j].Selected() != expected[j].Selected() || result[j].Natom() != expected[j].Natom()) std::abort();
+            }
+            return ns / batch / 1e6;
+          }
+          #include <random>
+          // Time only allocation and selection of the masks. No topology, frame or file I/O.
+          double midpoint(std::vector<double> v) {
+            std::sort(v.begin(), v.end());
+            return (v.at(5) + v.at(6)) / 2;
+          }
+          void compare_masks(const char* label, std::vector<int> const& ids, int copies, int shared) {
+            LES_ParmType data;
+            for (int copy : ids) data.AddLES_Atom(LES_AtomType(1,copy,0));
+            if (int(data.Ncopies())!=copies || int(ids.size())!=copies*385+shared) std::abort();
+            MaskArray expected = before(data);
+            if (int(expected.size())!=copies) std::abort();
+            int partial=0;
+            for (int j=0; j<copies; ++j) {
+              std::vector<int> indices;
+              for (unsigned int i=0; i<ids.size(); ++i)
+                if (ids[i]==0 || ids[i]==j+1) indices.push_back(i);
+              if (int(indices.size())!=385+shared || expected[j].Selected()!=indices ||
+                  expected[j].Natom()!=indices.back()+1) std::abort();
+              if (indices.back()+1!=int(ids.size())) ++partial;
+            }
+            std::vector<double> samples[2], diff;
+            int wins=0;
+            for (int r=-2;r<12;++r) {
+              for (int k=0;k<2;++k) {
+                int rev=(k+r+2)%2;
+                double ms=measure(rev?after:before,data,expected,1);
+                if (ms<=0) std::abort();
+                if (r>=0) samples[rev].push_back(ms);
+              }
+              if (r>=0) {
+                diff.push_back(samples[0].back()-samples[1].back());
+                if (diff.back()>0) ++wins;
+              }
+            }
+            for (int j=0;j<2;++j) {
+              std::cout<<"RAW "<<label<<" "<<copies<<" "<<shared<<" "<<j;
+              for (double v:samples[j]) std::cout<<" "<<v;
+              std::cout<<std::endl;
+            }
+            long long size=385+shared;
+            std::cout<<"MASKS "<<label<<" copies "<<copies<<" shared "<<shared<<" per_mask "<<size
+                     <<" partial_extents "<<partial<<" prior_visits "<<copies*size*(size-1)/2
+                     <<" ms "<<midpoint(samples[0])<<" "<<midpoint(samples[1])
+                     <<" paired_delta "<<midpoint(diff)<<" wins "<<wins<<"/12"<<std::endl;
+          }
+          void benchmark() {
+            std::ifstream input("ids.txt");
+            std::vector<int> ids;
+            for (int id;input>>id;) ids.push_back(id);
+            std::cout<<std::fixed<<std::setprecision(6);
+            compare_masks("bundled",ids,3,3664);
+            std::mt19937 rng(497);
+            std::shuffle(ids.begin(),ids.end(),rng);
+            compare_masks("shuffled",ids,3,3664);
+            std::vector<int> dedicated;
+            for (int i=0;i<385;++i)
+              for (int j=1;j<=3;++j) dedicated.push_back(j);
+            for (int shared : {0,1000,4000,16000}) {
+              std::vector<int> pattern(shared,0);
+              pattern.insert(pattern.end(),dedicated.begin(),dedicated.end());
+              compare_masks("shared-first",pattern,3,shared);
+              if (shared) {
+                std::rotate(pattern.begin(),pattern.begin()+shared,pattern.end());
+                compare_masks("shared-last",pattern,3,shared);
+              }
+            }
+            for (int copies : {1,2,4,8}) {
+              std::vector<int> pattern(4000,0);
+              for (int i=0;i<385;++i)
+                for (int j=1;j<=copies;++j) pattern.push_back(j);
+              compare_masks("copy-count",pattern,copies,4000);
+            }
+          }
+          """)
+          output.append(r"""
+          int main() {
+            benchmark();
+            unsigned int cases = 0, empty = 0, partial = 0;
+            for (int n = 0; n <= 7; n++) {
+              for (int sample = 0; sample < (1 << (2*n)); ++sample) {
+                LES_ParmType data;
+                for (int i = 0; i < n; ++i)
+                  data.AddLES_Atom(LES_AtomType(1, (sample >> (2*i)) & 3, 0));
+                MaskArray a = before(data), b = after(data);
+                if (a.size() != b.size()) return 2;
+                for (unsigned int j = 0; j < a.size(); ++j) {
+                  if (a[j].Selected() != b[j].Selected() || a[j].Natom() != b[j].Natom()) return 3;
+                  std::vector<int> expected;
+                  for (int i = 0; i < n; ++i) {
+                    unsigned int id = (sample >> (2*i)) & 3;
+                    if (!id || id == j+1) expected.push_back(i);
+                  }
+                  if (b[j].Selected()!=expected || b[j].Natom()!=(expected.empty()?0:expected.back()+1)) return 4;
+                  if (expected.empty()) ++empty;
+                  else if (expected.back()!=n-1) ++partial;
+                }
+                ++cases;
+              }
+            }
+            std::cout << "CONTROL matched patterns " << cases << " empty masks " << empty << " non-final extents " << partial << std::endl;
+            return cases==21845 && empty && partial ? 0 : 5;
+          }
+          """)
+          Path('src/VerifyLesMasks.cpp').write_text('\n'.join(output))
+          Path('src/masks.mk').write_text('include Makefile\ncheckles: VerifyLesMasks.o\n\t$(CXX) -o checkles VerifyLesMasks.o $(filter-out main.o,$(OBJECTS)) $(CUDA_TARGET) $(FFT_TARGET) $(READLINE_LIB) $(CPPTRAJ_LIB) $(LDFLAGS) $(CPPTRAJONLY_LIB)\n')
+          PY
+          make -C src -f masks.mk checkles > "$RUNNER_TEMP/les.log" 2>&1 || { tail -25 "$RUNNER_TEMP/les.log" | cut -c1-300; exit 1; }
+          src/checkles | tee check.log
+          test "$(grep -c '^MASKS ' check.log)" = 13
+          grep -F 'CONTROL matched patterns 21845 empty masks 501 non-final extents 29952' check.log
+      - name: Run upstream regression and require both comparisons
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          source cpptraj.sh
+          cd test/Test_LESsplit
+          bash RunTest.sh 2>&1 | tee "$RUNNER_TEMP/test.log"
+          grep -F 'All 2 comparisons passed.' "$RUNNER_TEMP/test.log"
+          git diff --exit-code HEAD -- ../../src/Action_LESsplit.cpp ../../src/Version.h
