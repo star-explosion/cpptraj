@@ -291,20 +291,21 @@ Action::RetType Action_Spam::Setup(ActionSetup& setup) {
   mask_.ResetMask();
   int idx = 0;
   watidx_.clear();
-  watidx_.reserve( setup.Top().Natom() );
+  if (purewater_)
+    watidx_.reserve( setup.Top().Natom() );
   for (Topology::res_iterator res = setup.Top().ResStart();
                               res != setup.Top().ResEnd(); res++)
   {
     if (res->Name().Truncated() == solvname_) {
       solvent_residues_.push_back(*res);
-      // Tabulate COM
-      double mass = 0.0;
-      for (int i = res->FirstAtom(); i < res->LastAtom(); i++) {
-        mask_.AddAtom( i );
-        watidx_.push_back( idx ); // TODO currently purewater only - skip if not purewater?
-        mass += setup.Top()[i].Mass();
+      // Only the pure-water pair list needs atom indices, in topology order.
+      if (purewater_) {
+        for (int i = res->FirstAtom(); i < res->LastAtom(); i++) {
+          mask_.AddSelectedAtom( i );
+          watidx_.push_back( idx );
+        }
+        idx++;
       }
-      idx++;
     }
   }
   if (solvent_residues_.empty()) {
@@ -319,6 +320,9 @@ Action::RetType Action_Spam::Setup(ActionSetup& setup) {
 
   // Set up pair list
   if (purewater_) {
+    // Preserve the extent set by AddAtom for the selected solvent atoms.
+    if (mask_.Nselected() > 0)
+      mask_.SetNatoms( mask_.back() + 1 );
     if (pairList_.SetupPairList( currentBox )) return Action::ERR;
   }
 
