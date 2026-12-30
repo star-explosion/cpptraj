@@ -1,0 +1,183 @@
+name: Verify SPAM on padded Amber topologies and gapped solvent selections
+on:
+  push:
+    branches: ['verify/spam-padded-parm7-45087ef']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      OMP_NUM_THREADS: 1
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 45087ef1c0db52a1356f439286bf51e42cec0301
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify sources and configure serial GNU build
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 45087ef1c0db52a1356f439286bf51e42cec0301
+          test "$(git rev-parse HEAD^)" = 8879402e8c48e97bd2ceff9d156b277284622d34
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'src/Action_Spam.cpp\nsrc/Version.h')"
+          git diff HEAD^ HEAD
+          git restore --source=HEAD^ -- src/Action_Spam.cpp src/Version.h
+          git diff --exit-code HEAD^ -- src
+          g++ --version
+          gfortran --version
+          lscpu | head -24
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -qq libreadline-dev libbz2-dev zlib1g-dev libnetcdf-dev netcdf-bin python3-netcdf4 libblas-dev liblapack-dev libfftw3-dev libarpack2-dev gfortran
+          ./configure --nobuildlibs -nosanderlib -notng gnu
+          grep -E '^(CXX|CPPTRAJ_LIB|READLINE|DIRECTIVES|LDFLAGS)' config.h
+      - name: Build the parent and revision and compare make depend
+        id: build
+        run: |
+          source cpptraj.sh
+          make -C src depend > "$RUNNER_TEMP/deps.log"
+          git diff HEAD^ -- src/cpptrajdepend 'src/*/*depend' > "$RUNNER_TEMP/parent-deps.diff"
+          echo "CONTROL upstream dependency diff bytes $(wc -c < "$RUNNER_TEMP/parent-deps.diff")"
+          git diff --stat HEAD^ -- src/cpptrajdepend 'src/*/*depend'
+          make -j4 install > "$RUNNER_TEMP/build.log" 2>&1 || { tail -50 "$RUNNER_TEMP/build.log"; exit 1; }
+          tail -10 "$RUNNER_TEMP/build.log"
+          cp bin/cpptraj bin/parent
+          git restore -- src/Action_Spam.cpp src/Version.h
+          git diff --exit-code -- src/Action_Spam.cpp src/Version.h
+          touch src/Action_Spam.cpp src/Version.h
+          bin/parent --version 2>&1 | grep -F 'V7.17.3'
+          make -C src depend >> "$RUNNER_TEMP/deps.log"
+          git diff HEAD -- src/cpptrajdepend 'src/*/*depend' > "$RUNNER_TEMP/candidate-deps.diff"
+          echo "CONTROL candidate dependency diff bytes $(wc -c < "$RUNNER_TEMP/candidate-deps.diff")"
+          diff -u "$RUNNER_TEMP/parent-deps.diff" "$RUNNER_TEMP/candidate-deps.diff"
+          echo 'MATCH make depend produces identical dependency files'
+          git restore -- src/cpptrajdepend 'src/*/*depend'
+          set -o pipefail
+          make -j4 install 2>&1 | tee "$RUNNER_TEMP/relink.log"
+          grep -F 'Action_Spam' "$RUNNER_TEMP/relink.log"
+          bin/cpptraj --version 2>&1 | grep -F 'V7.17.4'
+          git diff --exit-code HEAD -- src/Action_Spam.cpp src/Version.h
+          echo 'MATCH V7.17.3 to V7.17.4'
+          if cmp -s bin/parent bin/cpptraj; then exit 1; fi
+
+
+      - name: Verify the upstream SPAM regression with both executables
+        run: |
+          set -eo pipefail
+          source cpptraj.sh
+          for variant in parent cpptraj; do
+            export CPPTRAJ="$PWD/bin/$variant"
+            echo "TEST $CPPTRAJ"
+            "$CPPTRAJ" --version
+            (cd test/Test_SPAM && bash RunTest.sh) 2>&1 | tee "test-$variant.log"
+            grep -F 'All 5 comparisons passed.' "test-$variant.log"
+          done
+      - name: Check all outputs and compare ordinary and purewater commands
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          set -eo pipefail
+          source cpptraj.sh
+          /usr/bin/python3 -u - <<'PY'
+          from pathlib import Path
+          import subprocess as sp,re,time,statistics as stats,netCDF4,shutil
+          root=Path('test').resolve()
+          data=root/'Test_SPAM'
+          bins=[str(Path('bin/'+exe).resolve())for exe in ('parent','cpptraj')]
+          assert 'V7.17.3' in sp.getoutput(bins[0]+' --version') and 'V7.17.4' in sp.getoutput(bins[1]+' --version')
+          work=Path('measure').resolve()
+          work.mkdir()
+          shutil.copyfile(data/'peaks.xyz',work/'peaks.xyz')
+          print('ENV',netCDF4.__version__)
+          def read(t):
+              return (root/t).read_text()
+          def labels(t):
+              m=re.search(r'(?m)^%FLAG RESIDUE_LABEL *\n%FORMAT\([^\n]+\) *\n([^%]*)',t)
+              return m,[line[k:k+4] for line in m[1].splitlines()for k in range(0,len(line.rstrip()),4)]
+          def profile(t):
+              m,ll=labels(t)
+              starts=[int(x) for x in re.search(r'(?m)^%FLAG RESIDUE_POINTER *\n%FORMAT\([^\n]+\) *\n([^%]*)',t)[1].split()]
+              natom=int(re.search(r'(?m)^%FLAG POINTERS *\n%FORMAT\([^\n]+\) *\n([^%]*)',t)[1].split()[0])
+              assert len(starts)==len(ll) and starts==sorted(set(starts)) and starts[0]==1
+              atoms=[list(range(a,b)) for a,b in zip(starts,starts[1:]+[natom+1])]
+              return ll,atoms
+          def run_case(label,top,traj,cmd,names,reps=0,solv='WAT',repeat=1):
+              d=work/label
+              d.mkdir()
+              shutil.copyfile(data/'peaks.xyz',d/'peaks.xyz')
+              ll,atoms=profile(top.read_text())
+              ids=[i for i,x in enumerate(ll)if x.strip()==solv]
+              aa=[a for i in ids for a in atoms[i]]
+              assert ids and aa==sorted(set(aa))
+              with netCDF4.Dataset(traj)as nc:
+                  n=len(nc.dimensions['frame'])
+              print('CASE',label,'residues',len(ids),'atoms',len(aa),'gaps',aa[-1]-aa[0]+1-len(aa),'prior comparisons',len(aa)*(len(aa)-1)//2,'input frames',n*repeat)
+              text=('trajin '+str(traj)+'\n')*repeat+cmd+'\n'
+              (d/'spam.in').write_text(text)
+              print('COMMAND',label,'cpptraj -p',top,'-i spam.in',text.splitlines())
+              reference=None
+              def once(k):
+                  nonlocal reference
+                  for file in names:(d/file).unlink(missing_ok=True)
+                  start=time.perf_counter_ns()
+                  p=sp.run([bins[k],'-p',str(top),'-i','spam.in'],cwd=d,stdout=sp.PIPE,stderr=sp.STDOUT,timeout=160)
+                  elapsed=(time.perf_counter_ns()-start)/1e6
+                  log=p.stdout.decode(errors='replace')
+                  assert not p.returncode and 'Error:' not in log and ('Found %d solvent residues'%len(ids))in log,log[-1800:]
+                  answers=[(d/file).read_bytes()for file in names]
+                  assert all(answers)
+                  if reference is None:
+                      reference=answers
+                      print('OUTPUT',label,[(f,len(b),len(b.splitlines()))for f,b in zip(names,answers)])
+                  else:assert reference==answers,(label,k,[x for x,b,c in zip(names,answers,reference)if b!=c])
+                  return elapsed
+              times=[]
+              for i in range(-1,reps):
+                  pair=[0,0]
+                  for k in ([1,0]if i%2 else [0,1]):pair[k]=once(k)
+                  if i>=0:times.append(pair)
+              if times:
+                  print('RAW',label,times)
+                  print('RESULT',label,'paired rounds',len(times),'median ms',*[round(stats.median(v),3)for v in zip(*times)],'median saved ms',round(stats.median(x-y for x,y in times),3),'percent',round(stats.median(100*(1-y/x) for x,y in times),3),'wins',sum(y<x for x,y in times))
+              print('MATCH',label,'byte comparisons',len(names)*(2*reps+1))
+          normal=root/'tz2.truncoct.parm7'
+          t1=root/'tz2.truncoct.nc'
+          water=root/'spcbox.parm7'
+          t2=root/'spcbox.nc'
+          cmd='autoimage\nspam peaks.xyz name SPAM cut 12.0 info spam.info out spam.dat reorder summary summary.dat\ntrajout test.mdcrd onlyframes 1-2'
+          out=['spam.dat','spam.info','summary.dat','test.mdcrd']
+          pure='spam purewater name SPAM cut 12.0 out spampure.dat'
+          run_case('peaks',normal,t1,cmd,out,12)
+          run_case('purewater',water,t2,pure,['spampure.dat'],10)
+          run_case('peaks-times-five',normal,t1,cmd,out,6,repeat=5)
+          run_case('no-reorder',normal,t1,cmd.replace(' reorder',''),out)
+          run_case('mixed-water',normal,t1,pure,['spampure.dat'])
+          orig=water.read_text()
+          m,seq=labels(orig)
+          assert all(v.strip()=='WAT' for v in seq),seq[:10]
+          for variant,stride in [('alternate',2),('sparse',11)]:
+              fields=['ALT 'if i%stride==1 else v for i,v in enumerate(seq)]
+              content=''.join(''.join(fields[i:i+20])+'\n'for i in range(0,len(seq),20))
+              t=work/(variant+'.parm7')
+              t.write_text(orig[:m.start(1)]+content+orig[m.end(1):])
+              run_case(variant,t,t2,pure+' solv ALT',['spampure.dat'],solv='ALT')
+          print('MATCH both modes and selected non-contiguous solvent subsets')
+          PY
+      - name: Run the upstream serial test target with long cases
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          set -eo pipefail
+          source cpptraj.sh
+          cd test
+          rc=0
+          make test.showerrors > "$RUNNER_TEMP/regression.log" 2>&1 || rc=$?
+          tail -60 "$RUNNER_TEMP/regression.log"
+          grep -Ei 'LES split/average|out of [0-9]+ (comparisons|tests)|tests skipped|failed|warnings|error:|Skipped tests' "$RUNNER_TEMP/regression.log" | tail -55 | sed 's/^/RESULT /' || true
+          echo "CONTROL suite return $rc"
+          ls -l Test_SPAM
+          grep -A6 'SPAM tests' "$RUNNER_TEMP/regression.log" | sed 's/^/MATCH /' || true
+          test -s Test_SPAM/spampure.dat
+          test -s Test_SPAM/spam.dat
+          test "$rc" -eq 0
