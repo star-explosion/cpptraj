@@ -1,0 +1,205 @@
+name: Measure cpptraj Action setup and test LES topology changes
+on:
+  push:
+    branches: ['verify/les-timer-topologies-fdaac11']
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'star-explosion/cpptraj'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      OMP_NUM_THREADS: 1
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: fdaac1196a056257d6bd572f47e9dfc7e85a97eb
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify sources and configure serial GNU build
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = fdaac1196a056257d6bd572f47e9dfc7e85a97eb
+          test "$(git rev-parse HEAD^)" = 8879402e8c48e97bd2ceff9d156b277284622d34
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'src/Action_LESsplit.cpp\nsrc/Version.h')"
+          git diff HEAD^ HEAD
+          git restore --source=HEAD^ -- src/Action_LESsplit.cpp src/Version.h
+          git diff --exit-code HEAD^ -- src
+          g++ --version
+          gfortran --version
+          lscpu | head -24
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -qq libreadline-dev libbz2-dev zlib1g-dev libnetcdf-dev netcdf-bin libblas-dev liblapack-dev libfftw3-dev libarpack2-dev gfortran
+          ./configure --nobuildlibs -nosanderlib -notng -timer gnu
+          grep -F -- -DTIMER config.h
+          grep -E '^(CXX|CPPTRAJ_LIB|READLINE|DIRECTIVES|LDFLAGS)' config.h
+      - name: Build the parent and revision and compare make depend
+        id: build
+        run: |
+          source cpptraj.sh
+          make -C src depend > "$RUNNER_TEMP/deps.log"
+          git diff HEAD^ -- src/cpptrajdepend 'src/*/*depend' > "$RUNNER_TEMP/parent-deps.diff"
+          echo "CONTROL upstream dependency diff bytes $(wc -c < "$RUNNER_TEMP/parent-deps.diff")"
+          git diff --stat HEAD^ -- src/cpptrajdepend 'src/*/*depend'
+          make -j4 install > "$RUNNER_TEMP/build.log" 2>&1 || { tail -50 "$RUNNER_TEMP/build.log"; exit 1; }
+          tail -10 "$RUNNER_TEMP/build.log"
+          cp bin/cpptraj bin/parent
+          git restore -- src/Action_LESsplit.cpp src/Version.h
+          git diff --exit-code -- src/Action_LESsplit.cpp src/Version.h
+          touch src/Action_LESsplit.cpp src/Version.h
+          bin/parent --version 2>&1 | grep -F 'V7.17.3'
+          make -C src depend >> "$RUNNER_TEMP/deps.log"
+          git diff HEAD -- src/cpptrajdepend 'src/*/*depend' > "$RUNNER_TEMP/candidate-deps.diff"
+          echo "CONTROL candidate dependency diff bytes $(wc -c < "$RUNNER_TEMP/candidate-deps.diff")"
+          diff -u "$RUNNER_TEMP/parent-deps.diff" "$RUNNER_TEMP/candidate-deps.diff"
+          echo 'MATCH make depend produces identical dependency files'
+          git restore -- src/cpptrajdepend 'src/*/*depend'
+          set -o pipefail
+          make -j4 install 2>&1 | tee "$RUNNER_TEMP/relink.log"
+          grep -F 'Action_LESsplit' "$RUNNER_TEMP/relink.log"
+          bin/cpptraj --version 2>&1 | grep -F 'V7.17.4'
+          git diff --exit-code HEAD -- src/Action_LESsplit.cpp src/Version.h
+          echo 'MATCH V7.17.3 to V7.17.4'
+          if cmp -s bin/parent bin/cpptraj; then exit 1; fi
+
+      - name: Verify fixture identity and both versions
+        run: |
+          set -euo pipefail
+          git diff --exit-code HEAD^ HEAD -- test/Test_LESsplit
+          git diff --exit-code HEAD -- src/Action_LESsplit.cpp src/Version.h test/Test_LESsplit
+          bin/parent --version 2>&1 | grep -F 'V7.17.3'
+          bin/cpptraj --version 2>&1 | grep -F 'V7.17.4'
+      - name: Compare all four outputs, exercise topology changes and record native timing
+        run: |
+          set -eo pipefail
+          source cpptraj.sh
+          python3 -u - <<'PY'
+          import json, re, subprocess, time, statistics as st
+          from pathlib import Path
+          from decimal import Decimal
+          exes=[Path('bin/parent').resolve(),Path('bin/cpptraj').resolve()]
+          src=Path('test/Test_LESsplit').resolve()
+          root=Path('measure').resolve()
+          root.mkdir()
+          for x in ['lesparm','run0.crd']:
+              (root/x).symlink_to(src/x)
+          text=(src/'lesparm').read_text()
+          def readflag(name):
+              section=text.split('%FLAG '+name,1)[1].split('%FLAG',1)[0]
+              return [int(t) for line in section.splitlines() if not line.startswith('%') for t in line.split()]
+          ids=readflag('LES_CNUM')
+          n=readflag('POINTERS')[0]
+          assert len(ids)==n and set(ids)=={0,1,2,3}
+          # Distinguish a second topology by exchanging the first and last copy labels.
+          prefix,section=text.split('%FLAG LES_CNUM',1)
+          block,sep,tail=section.partition('%FLAG')
+          reverse=''.join(l if l.startswith('%') else l.translate(str.maketrans('13','31')) for l in block.splitlines(keepends=True))
+          assert reverse!=block and len(block)==len(reverse)
+          (root/'other.parm7').write_text(prefix+'%FLAG LES_CNUM'+reverse+sep+tail)
+          def decode(raw,n):
+              lines=raw.splitlines()[1:]
+              height=(3*n+9)//10
+              assert len(lines)==5*height
+              result=[]
+              for j in range(5):
+                  frame=[]
+                  for line in lines[j*height:(j+1)*height]:
+                      assert len(line)%8==0
+                      for pos in range(0,len(line),8):
+                          v=Decimal(line[pos:pos+8].decode())*1000
+                          assert v==int(v)
+                          frame.append(int(v))
+                  assert len(frame)==3*n
+                  result.append(frame)
+              return result
+          frames=decode((src/'run0.crd').read_bytes(),n)
+          ref={}
+          for k in [1,2,3]:
+              idx=[3*i+d for i,v in enumerate(ids) if v in (0,k) for d in range(3)]
+              assert len(idx)==3*4049
+              ref['splittraj.'+str(k-1)]=[[row[i] for i in idx] for row in frames]
+          ref['avg.crd']=[[(a+b+c+1)//3 for a,b,c in zip(*rows,strict=True)] for rows in zip(*ref.values(),strict=True)]
+          for k in ['splittraj.0','avg.crd']:
+              assert decode((src/(k+'.save')).read_bytes(),4049)==ref[k]
+          assert ref['splittraj.0']!=ref['splittraj.2']
+          print('GOLDEN independent selections agree with both saved results')
+          official=(src/'RunTest.sh').read_text().split('cat > les.in <<EOF\n',1)[1].split('EOF',1)[0]
+          assert official=='parm lesparm\ntrajin run0.crd\nlessplit out splittraj average avg.crd\n'
+          # Use single-topology output as a byte reference only after checking every coordinate.
+          total=0
+          def run(i,script,skips=0):
+              global total
+              (root/'les.in').write_text(script)
+              for f in ref:(root/f).unlink(missing_ok=True)
+              start=time.perf_counter_ns()
+              p=subprocess.run([exes[i],'-i','les.in'],cwd=root,capture_output=True,timeout=40)
+              elapsed=(time.perf_counter_ns()-start)/1e6
+              msg=(p.stdout+p.stderr).decode(errors='replace')
+              assert p.returncode==0 and 'Error:' not in msg,msg[-3200:]
+              assert msg.count('Already set up for LES parm')==skips,msg[-3200:]
+              assert msg.count('4049 atoms in LES copy')==3,msg[-3200:]
+              assert msg.count('ACTION SETUP FOR PARM')==1+2*skips,msg[-3200:]
+              times=[elapsed]
+              for label in ['Action setup','Action frame processing']:
+                  hits=re.findall(label+r':\s*([0-9.]+) s',msg)
+                  assert len(hits)==1,msg[-2000:]
+                  times.append(round(float(hits[0])*1000,4))
+              data={f:(root/f).read_bytes() for f in ref}
+              total+=len(data)
+              return times,data
+          _,original=run(0,official)
+          chunks={}
+          height=(3*4049+9)//10
+          for f,data in original.items():
+              assert decode(data,4049)==ref[f]
+              lines=data.splitlines(keepends=True)[1:]
+              chunks[f]=[b''.join(lines[j*height:(j+1)*height]) for j in range(5)]
+          assert chunks['splittraj.0'][0]!=chunks['splittraj.0'][2]
+          assert chunks['splittraj.0'][0]!=chunks['splittraj.2'][0]
+          def check(data,top,which):
+              for f,b in data.items():
+                  source={'splittraj.0':'splittraj.2','splittraj.2':'splittraj.0'}.get(f,f) if top else f
+                  assert b.split(b'\n',1)[1]==b''.join(chunks[source][j] for j in which),(f,source,top,len(which),len(b))
+          for a in [0,1]:
+              for end in [3,5]:
+                  accepted=list(range(0,end,2))
+                  expected=None
+                  for switch in [False,True]:
+                      schedule=list(range(end)) if switch else accepted
+                      script='parm lesparm\nparm other.parm7\n'
+                      for j in schedule:
+                          script+=f'trajin run0.crd {j+1} {j+1} parmindex {a^(j%2)}\n'
+                      script+='lessplit out splittraj average avg.crd\n'
+                      for i in [0,1]:
+                          _,data=run(i,script,end//2 if switch else 0)
+                          check(data,a,accepted)
+                          if expected is None:expected=data
+                          assert data==expected,(a,end,switch,i)
+                  print('SWITCH initial',a,'read',end,'kept',[j+1 for j in accepted],'both binaries match uninterrupted control')
+          print('MATCH topology switches 16 commands 64 files with independent atom and frame checks')
+          for repeats in [1,10]:
+              script=official.replace('trajin run0.crd\n','trajin run0.crd\n'*repeats)
+              expected=None
+              samples=[[],[]]
+              for k in range(-2,16):
+                  for i in ([0,1] if k%2==0 else [1,0]):
+                      values,data=run(i,script)
+                      if expected is None:
+                          check(data,0,list(range(5))*repeats)
+                          expected=data
+                      assert data==expected,(i,k,repeats)
+                      if k>=0:samples[i].append(values)
+              print('RAW',5*repeats,json.dumps(samples))
+              for j,label in enumerate(['process','setup','frame']):
+                  x,y=([r[j] for r in s] for s in samples)
+                  assert len(x)==len(y)==16 and min(x)>0
+                  savings=[a-b for a,b in zip(x,y)]
+                  pct=[100*(1-b/a) for a,b in zip(x,y)]
+                  print('RESULT',5*repeats,label,*[round(t,4) for t in [st.median(x),st.median(y),st.median(savings),st.median(pct)]],sum(t>0 for t in savings))
+          assert total==356,total
+          print('MATCH',total,'files including warmups and one full reference')
+          PY
+          git diff --exit-code HEAD -- src/Action_LESsplit.cpp src/Version.h test/Test_LESsplit
